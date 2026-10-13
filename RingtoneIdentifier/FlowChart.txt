@@ -1,5 +1,7 @@
-numpy
-scipy
-sounddevice
-soundfile
-librosa
+Audio file or microphone capture
+             |
+             v
+Mono + resample -> overlapping windowed FFT -> local spectral peaks
+             -> anchor/target constellation hashes
+             -> local hash lookup + time-offset voting
+             -> best candidate, score, offset, and visual analysis

@@ -1,0 +1,4 @@
+numpy
+scipy
+sounddevice
+soundfile>=0.14
