@@ -17,9 +17,8 @@ FAN_VALUE = 8
 TARGET_ZONE = (2, 36)  # target frames after an anchor
 PEAK_NEIGHBORHOOD = (17, 13)  # time frames, frequency bins
 MAX_PEAKS_PER_FRAME = 5
-MIN_MATCHES = 12
-UNKNOWN_SCORE = 0.12
 RECORD_SECONDS = 12
+NOISE_SECONDS = 1.5
 
 for directory in (RINGTONES_DIR, FINGERPRINTS_DIR, RECORDINGS_DIR):
     directory.mkdir(parents=True, exist_ok=True)

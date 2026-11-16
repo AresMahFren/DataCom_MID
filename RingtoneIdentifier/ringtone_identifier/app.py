@@ -1,3 +1,4 @@
+# pyright: basic
 """Tk desktop interface for the ringtone fingerprinting prototype."""
 
 import threading
@@ -11,8 +12,14 @@ import numpy as np
 import sounddevice as sd  # pyright: ignore[reportMissingTypeStubs]  # Runtime API has no discoverable Pylance stubs.
 import soundfile as sf  # pyright: ignore[reportMissingTypeStubs]  # Runtime API has no discoverable Pylance stubs.
 
-from .audio import load_audio
-from .config import APP_NAME, MIN_MATCHES, RECORD_SECONDS, RECORDINGS_DIR, SAMPLE_RATE, UNKNOWN_SCORE
+from .audio import load_audio, prepare_audio
+from .config import (
+    APP_NAME,
+    NOISE_SECONDS,
+    RECORD_SECONDS,
+    RECORDINGS_DIR,
+    SAMPLE_RATE,
+)
 from .fingerprint import accepted_match, extract_fingerprint, match_fingerprints
 from .library import add_audio, load_library
 from .models import AudioFeatures, Library, MatchResult
@@ -25,6 +32,7 @@ MUTED = "#8290a7"
 ACCENT = "#60e5c2"
 BLUE = "#77a8ff"
 ORANGE = "#ffbe72"
+MATCH_COLOR = "#ffd166"
 
 
 class RingtoneApp:
@@ -43,8 +51,10 @@ class RingtoneApp:
         self.reference_features: AudioFeatures | None = None
         self.last_result: MatchResult | None = None
         self.last_results: list[MatchResult] = []
+        self.matched_constellation_pairs: list[tuple[int, int, int, int, int, int, int, int]] = []
         self.performance_history: list[dict[str, float]] = []
         self.last_match_seconds: float = 0.0
+        self.devices: list[tuple[int, str, float, int]] = []
         self.spectrogram_zoom: dict[str, float] = {"live": 1.0, "reference": 1.0}
         self.audio_selection: dict[str, tuple[float, float]] = {"live": (0.0, 1.0), "reference": (0.0, 1.0)}
         self.selection_active: dict[str, bool] = {"live": False, "reference": False}
@@ -65,11 +75,11 @@ class RingtoneApp:
         self.sidebar = tk.Frame(shell, bg="#0e1728", width=222)
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
-        tk.Label(self.sidebar, text="◉  SONORA", bg="#0e1728", fg=ACCENT,
+        tk.Label(self.sidebar, text="◉  Ring-A-ton", bg="#0e1728", fg=ACCENT,
                  font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=23, pady=(27, 4))
         tk.Label(self.sidebar, text="AUDIO FINGERPRINT LAB", bg="#0e1728", fg=MUTED,
                  font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=25, pady=(0, 34))
-        self.nav_buttons = {}
+        self.nav_buttons: dict[str, tk.Button] = {}
         for name, glyph in (("Overview", "◫"), ("Analysis", "⌁"), ("Performance", "◷")):
             button = tk.Button(self.sidebar, text=f"  {glyph}    {name}", anchor="w",
                                command=lambda n=name: self._navigate(n), relief="flat", bd=0,
@@ -114,22 +124,22 @@ class RingtoneApp:
                  bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w", pady=(4, 0))
         actions = tk.Frame(top, bg=BG)
         actions.pack(side="right", anchor="center")
-        self.input_combo = ttk.Combobox(actions, width=29, state="readonly")
+        self.input_combo = ttk.Combobox(actions, width=42, state="readonly")
         self.input_combo.pack(side="left", padx=(0, 9), ipady=7)
         tk.Button(actions, text="↻", command=self._refresh_devices, relief="flat", bd=0,
                   bg=PANEL, fg=TEXT, font=("Segoe UI", 12), padx=12, pady=6,
                   cursor="hand2").pack(side="left", padx=(0, 9))
-        self.record_button = tk.Button(actions, text="●  Record 12 seconds", command=self._record,
+        self.record_button = tk.Button(actions, text="●  Record with Noise Sample", command=self._record,
                                        relief="flat", bd=0, bg=ACCENT, fg="#08211e",
                                        activebackground="#88f5d8", font=("Segoe UI", 10, "bold"),
                                        padx=15, pady=10, cursor="hand2")
         self.record_button.pack(side="left")
-        self._refresh_devices()
 
         self.status = tk.Label(content, text="●  Ready  ·  Import a ringtone to build your local reference library.",
                                bg="#102a2a", fg=ACCENT, anchor="w", padx=14, pady=9,
                                font=("Segoe UI", 9))
         self.status.pack(fill="x", pady=(0, 13))
+        self._refresh_devices()
 
         capture_tools = tk.Frame(content, bg=PANEL, padx=12, pady=10)
         capture_tools.pack(fill="x", pady=(0, 13))
@@ -152,7 +162,7 @@ class RingtoneApp:
 
         cards = tk.Frame(content, bg=BG)
         cards.pack(fill="x", pady=(0, 14))
-        self.metric_labels = {}
+        self.metric_labels: dict[str, tk.Label] = {}
         for title, value, color in (("BEST CANDIDATE", "—", ACCENT), ("MATCH SCORE", "—", BLUE),
                                      ("PEAK PAIRS", "—", ORANGE), ("MATCH OFFSET", "—", ACCENT)):
             card = tk.Frame(cards, bg=PANEL, padx=16, pady=12)
@@ -170,9 +180,10 @@ class RingtoneApp:
         self.live_panel, self.live_wave, self.live_spec, self.live_selection_label = self._visualizer(
             visualizers, 0, "LIVE INPUT", "Microphone recording", ACCENT)
         self.ref_panel, self.ref_wave, self.ref_spec, self.reference_selection_label = self._visualizer(
-            visualizers, 1, "MATCHED REFERENCE", "Matched library track", BLUE)
+            visualizers, 1, "MATCHED REFERENCE", "Top candidate from imported library", BLUE)
         self.live_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self.ref_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        self._build_constellation_legend(content)
 
         footer = tk.Frame(content, bg=BG)
         footer.pack(fill="x", pady=(13, 0))
@@ -237,6 +248,18 @@ class RingtoneApp:
         spec.bind("<Button-4>", lambda event, c=column: self._zoom_spec(event, c, 1))
         spec.bind("<Button-5>", lambda event, c=column: self._zoom_spec(event, c, -1))
         return panel, wave, spec, selection_label
+
+    def _build_constellation_legend(self, parent: tk.Misc) -> None:
+        legend = tk.Frame(parent, bg=PANEL, padx=12, pady=7)
+        legend.pack(fill="x", pady=(6, 0))
+        tk.Label(legend, text="PEAK CONSTELLATION", bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 15))
+        for text, color in (("●  Live peaks", ACCENT), ("●  Reference peaks", BLUE),
+                            ("━  Matching anchor → target pair", MATCH_COLOR)):
+            tk.Label(legend, text=text, bg=PANEL, fg=color,
+                     font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 16))
+        tk.Label(legend, text="Gold lines mark peak pairs found in both tracks",
+                 bg=PANEL, fg=MUTED, font=("Segoe UI", 8)).pack(side="right")
 
     def _begin_selection(self, event: Any, key: str) -> None:
         canvas = self.live_wave if key == "live" else self.ref_wave
@@ -347,15 +370,30 @@ class RingtoneApp:
         self.analysis_hint = tk.Label(head, text="Five-second confidence windows · select a recording to populate",
                                       bg=BG, fg=MUTED, font=("Segoe UI", 8))
         self.analysis_hint.pack(side="right")
+        tk.Label(self.analysis, text="ALIGNED SIGNAL COMPARISON · NORMALIZED AMPLITUDE vs TIME",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(10, 0))
+        self.comparison_graph = tk.Canvas(self.analysis, height=180, bg=PANEL,
+                                          highlightthickness=0)
+        self.comparison_graph.pack(fill="x", pady=(7, 2))
+        self.comparison_graph.bind("<Configure>", lambda _event: self._draw_signal_comparison())
+        comparison_legend = tk.Frame(self.analysis, bg=BG)
+        comparison_legend.pack(fill="x", pady=(0, 8))
+        for label, color in (("━  Live recording", ACCENT),
+                             ("━  Matched reference, shifted by match offset", BLUE),
+                             ("│  Aligned fingerprint peaks", MATCH_COLOR)):
+            tk.Label(comparison_legend, text=label, bg=BG, fg=color,
+                     font=("Segoe UI", 8)).pack(side="left", padx=(4, 14))
+        tk.Label(self.analysis, text="MATCH CONFIDENCE · 5-SECOND WINDOWS",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(2, 0))
         self.analysis_graph = tk.Canvas(self.analysis, height=230, bg=PANEL,
                                        highlightthickness=0)
         self.analysis_graph.pack(fill="x", pady=(9, 5))
         self.analysis_graph.bind("<Configure>", lambda _event: self._draw_analysis_graph())
         legend = tk.Frame(self.analysis, bg=BG)
         legend.pack(fill="x", pady=(1, 6))
-        tk.Label(legend, text="●  Confidence per 5-second window", bg=BG, fg=ACCENT,
+        tk.Label(legend, text="●  Match score in each 5-second window", bg=BG, fg=ACCENT,
                  font=("Segoe UI", 8)).pack(side="left", padx=(4, 14))
-        tk.Label(legend, text="●  Best candidate fingerprint score", bg=BG, fg=BLUE,
+        tk.Label(legend, text="●  Score is measured against the selected reference", bg=BG, fg=BLUE,
                  font=("Segoe UI", 8)).pack(side="left")
         tk.Label(self.analysis, text="3-SECOND SEGMENT COVERAGE", bg=BG, fg=MUTED,
                  font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(5, 0))
@@ -409,16 +447,37 @@ class RingtoneApp:
             self.root.after_idle(lambda: self.page_scroll.yview_moveto(0))
         if self.live_features:
             self._draw_segments(self.live_features, self.last_results)
+            self._draw_signal_comparison()
             self._draw_analysis_graph()
         self._draw_performance_graphs()
 
     def _refresh_devices(self):
         try:
-            devices = [(i, d["name"]) for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0]
+            previous_device = None
+            if getattr(self, "devices", None) and self.input_combo.current() >= 0:
+                previous_device = self.devices[self.input_combo.current()][0]
+            default_input = sd.default.device[0]
+            raw_devices = sd.query_devices()
+            devices = []
+            for i, device_info in enumerate(raw_devices):
+                channels = int(device_info["max_input_channels"])
+                if channels <= 0:
+                    continue
+                host_api = sd.query_hostapis(int(device_info["hostapi"]))["name"]
+                is_default = i == default_input
+                label = f"{device_info['name']} ({host_api})"
+                if is_default:
+                    label += " · Windows default"
+                devices.append((i, label, float(device_info["default_samplerate"]), channels))
             self.devices = devices
-            self.input_combo["values"] = [f"{i} · {name}" for i, name in devices]
+            self.input_combo["values"] = [item[1] for item in devices]
             if devices:
-                self.input_combo.current(0)
+                selected = next((i for i, item in enumerate(devices)
+                                 if item[0] == previous_device), None)
+                if selected is None:
+                    selected = next((i for i, item in enumerate(devices)
+                                     if item[0] == default_input), 0)
+                self.input_combo.current(selected)
             else:
                 self.input_combo.set("No microphone found")
         except Exception as error:
@@ -431,15 +490,26 @@ class RingtoneApp:
         if not getattr(self, "devices", []):
             messagebox.showerror(APP_NAME, "Connect or select an available microphone first.")
             return
-        device = self.devices[self.input_combo.current()][0]
+        selection = self.input_combo.current()
+        if selection < 0 or selection >= len(self.devices):
+            messagebox.showerror(APP_NAME, "Choose an input device from the microphone list first.")
+            return
+        device, label, default_rate, channels = self.devices[selection]
         self.busy = True
         self.record_button.configure(state="disabled", text="●  Recording…")
-        self.status.configure(text=f"●  Listening for {RECORD_SECONDS} seconds…", fg=ORANGE, bg="#30251a")
-        threading.Thread(target=self._record_worker, args=(device,), daemon=True).start()
+        self.status.configure(
+            text=(f"●  Stay quiet for {NOISE_SECONDS:g}s; start the ringtone when prompted. "
+                  f"The app then captures {RECORD_SECONDS}s through {label}."),
+                              fg=ORANGE, bg="#30251a")
+        threading.Thread(target=self._record_worker,
+                         args=(device, label, default_rate, channels), daemon=True).start()
 
     def _refresh_recordings(self) -> None:
         self.recording_paths = sorted(
-            RECORDINGS_DIR.glob("*.wav"), key=lambda path: path.stat().st_mtime, reverse=True
+            (path for path in RECORDINGS_DIR.glob("*.wav")
+             if not path.stem.endswith("_noise")),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
         )
         self.recording_combo["values"] = [
             f"{path.name}  ·  {path.stat().st_size / 1024:.0f} KB" for path in self.recording_paths
@@ -476,33 +546,88 @@ class RingtoneApp:
     def _file_analysis_worker(self, path: Path) -> None:
         try:
             samples, _ = load_audio(path)
-            self._process_query(samples, source=path.name)
+            noise_path = path.with_name(f"{path.stem}_noise.wav")
+            noise_profile = load_audio(noise_path)[0] if noise_path.is_file() else None
+            self._process_query(samples, source=path.name, noise_profile=noise_profile)
         except Exception as error:
             self.root.after(0, lambda exc=error: self._finish_error(exc))
 
-    def _record_worker(self, device: int) -> None:
+    def _record_worker(self, device: int, label: str, default_rate: float,
+                       max_channels: int) -> None:
         try:
-            samples = sd.rec(int(RECORD_SECONDS * SAMPLE_RATE), samplerate=SAMPLE_RATE,
-                             channels=1, dtype="float32", device=device)
+            capture_rate = None
+            capture_channels = None
+            rates = list(dict.fromkeys((SAMPLE_RATE, int(round(default_rate)), 48_000, 44_100)))
+            channel_options = list(dict.fromkeys((1, min(2, max_channels))))
+            failures = []
+            for rate in rates:
+                if rate <= 0:
+                    continue
+                for channels in channel_options:
+                    try:
+                        sd.check_input_settings(device=device, channels=channels,
+                                                dtype="float32", samplerate=rate)
+                        capture_rate, capture_channels = rate, channels
+                        break
+                    except Exception as error:
+                        failures.append(str(error))
+                if capture_rate is not None:
+                    break
+            if capture_rate is None or capture_channels is None:
+                detail = failures[-1] if failures else "No compatible sample rate was found."
+                raise RuntimeError(f"Cannot record from {label}. Check Windows microphone access. {detail}")
+
+            noise_frame_count = int(round(NOISE_SECONDS * capture_rate))
+            query_frame_count = int(round(RECORD_SECONDS * capture_rate))
+            capture = sd.rec(noise_frame_count + query_frame_count, samplerate=capture_rate,
+                             channels=capture_channels, dtype="float32", device=device)
+            time.sleep(NOISE_SECONDS)
+            self.root.after(0, lambda: self.status.configure(
+                text="●  Noise sample ready. Start playing the ringtone now…",
+                fg=ACCENT, bg="#102a2a"))
             sd.wait()
-            samples = samples[:, 0]
+            noise_profile = prepare_audio(capture[:noise_frame_count].copy(), capture_rate)
+            samples = prepare_audio(capture[noise_frame_count:].copy(), capture_rate)
+            peak_level = float(np.max(np.abs(samples))) if samples.size else 0.0
+            rms_level = float(np.sqrt(np.mean(np.square(samples)))) if samples.size else 0.0
+            if peak_level <= 1e-6:
+                raise RuntimeError(
+                    f"{label} recorded silence. Select the headset microphone (not its headphone/output device), "
+                    "check Windows microphone privacy access, then try again."
+                )
             path = RECORDINGS_DIR / f"capture_{int(time.time())}.wav"
+            noise_path = path.with_name(f"{path.stem}_noise.wav")
             sf.write(path, samples, SAMPLE_RATE)
-            self._process_query(samples, str(path))
+            sf.write(noise_path, noise_profile, SAMPLE_RATE)
+            level_note = "low input level; move the headset mic closer" if rms_level < 0.001 else "mic level OK"
+            self._process_query(samples, f"{path.name} · {label} · {level_note}", noise_profile)
         except Exception as error:
             self.root.after(0, lambda exc=error: self._finish_error(exc))
 
-    def _process_query(self, samples: np.ndarray, source: str = "recording") -> None:
+    def _process_query(self, samples: np.ndarray, source: str = "recording",
+                       noise_profile: np.ndarray | None = None) -> None:
         started = time.perf_counter()
-        query = extract_fingerprint(samples)
+        query = extract_fingerprint(samples, noise_profile, self._publish_analysis_stage)
+        self._publish_analysis_stage("3/4  Reading imported ringtone fingerprints…")
         library = load_library()
+        if not library:
+            raise RuntimeError("No imported ringtone fingerprints are available. Import an MP3 or other audio file first.")
+        self._publish_analysis_stage(
+            f"4/4  Comparing the cleaned recording with {len(library)} imported ringtone(s)…"
+        )
         results = match_fingerprints(query["hashes"], library)
         elapsed = time.perf_counter() - started
         winner = accepted_match(results)
+        display_candidate = winner or (results[0] if results else None)
         reference_samples = np.array([], dtype=np.float32)
         reference_features = None
-        if winner:
-            entry = library[winner["name"]]
+        if display_candidate:
+            self._publish_analysis_stage(
+                f"Loading {display_candidate['name']} from the imported library for comparison…"
+            )
+            # Show the closest reference for comparison even when it is not an
+            # accepted identification.
+            entry = library[display_candidate["name"]]
             try:
                 reference_path = (self.root_path / entry["file"]).resolve()
                 reference_samples, _ = load_audio(reference_path)
@@ -511,6 +636,19 @@ class RingtoneApp:
                 pass
         self.root.after(0, lambda: self._show_result(samples, query, results, winner,
                                                       reference_samples, reference_features, elapsed, source))
+
+    def _publish_analysis_stage(self, text: str) -> None:
+        """Show worker progress in the Tk window before continuing the analysis."""
+        updated = threading.Event()
+
+        def update_status() -> None:
+            self.status.configure(text=f"●  {text}", fg=BLUE, bg="#17243a")
+            updated.set()
+
+        self.root.after(0, update_status)
+        if updated.wait(timeout=2):
+            # Let Tk repaint so short analysis steps remain visible to the user.
+            time.sleep(0.25)
 
     @property
     def root_path(self) -> Path:
@@ -529,6 +667,7 @@ class RingtoneApp:
         self._update_selection_display("reference")
         self.last_result = winner
         self.last_results = results
+        self.matched_constellation_pairs = self._find_matched_constellation_pairs()
         self.last_match_seconds = elapsed
         self._refresh_recordings()
         self.performance_history.append({"duration": query["duration"],
@@ -537,22 +676,18 @@ class RingtoneApp:
         self.performance_history = self.performance_history[-12:]
         self._draw_performance_graphs()
         best = results[0] if results else None
-        candidate_name = winner["name"] if winner else (f"Possible: {best['name']}" if best else "Unknown")
+        # The matcher ranks every library track, but any positive aligned match
+        # is now reported as an identification.
+        candidate_name = winner["name"] if winner else "No ringtone identified"
         self.metric_labels["BEST CANDIDATE"].configure(text=candidate_name)
-        self.metric_labels["MATCH SCORE"].configure(text=f"{best['score'] * 100:.1f}%" if best else "0.0%")
+        self.metric_labels["MATCH SCORE"].configure(text=self._format_match_score(best["score"]) if best else "0.0%")
         self.metric_labels["PEAK PAIRS"].configure(text=f"{best['matches']:,}" if best else "0")
         self.metric_labels["MATCH OFFSET"].configure(text=f"{max(0, best['offset']) * 512 / SAMPLE_RATE:.1f}s" if best else "—")
         if winner:
             self.status.configure(text=f"●  Match found: {winner['name']}  ·  {elapsed * 1000:.0f} ms analysis  ·  {source}",
                                   fg=ACCENT, bg="#102a2a")
-        elif best:
-            self.status.configure(
-                text=(f"●  No confident ID. Closest: {best['name']} · {best['score'] * 100:.1f}% · "
-                      f"{best['matches']} aligned peak pairs (needs {MIN_MATCHES} and "
-                      f"{UNKNOWN_SCORE * 100:.0f}% score). Try Identify selection on the ringtone section."),
-                fg=ORANGE, bg="#30251a")
         else:
-            self.status.configure(text=f"●  No usable peak pairs found in {source}. Try a longer or louder clip.",
+            self.status.configure(text=f"●  No ringtone identified. No matching fingerprint found in the imported library for {source}.",
                                   fg=ORANGE, bg="#30251a")
         self._draw_wave(self.live_wave, self.live_samples, ACCENT)
         self._draw_spec(self.live_spec, self.live_features, ACCENT)
@@ -560,13 +695,66 @@ class RingtoneApp:
             self._draw_wave(self.ref_wave, self.reference_samples, BLUE)
             self._draw_spec(self.ref_spec, self.reference_features, BLUE)
         self._draw_segments(query, results)
+        self._draw_signal_comparison()
         self._draw_analysis_graph()
         self._set_busy(False)
+
+    @staticmethod
+    def _format_match_score(score: float) -> str:
+        percent = score * 100
+        if 0 < percent < 0.1:
+            return "<0.1%"
+        return f"{percent:.1f}%"
+
+    def _find_matched_constellation_pairs(self) -> list[tuple[int, int, int, int, int, int, int, int]]:
+        """Return aligned anchor/target peaks for drawing on both spectrograms."""
+        if not self.last_result or not self.live_features or not self.reference_features:
+            return []
+        entry = self.library.get(self.last_result["name"])
+        if not entry:
+            return []
+        index = entry.get("index", {})
+        offset = self.last_result["offset"]
+        pairs: set[tuple[int, int, int, int, int, int, int, int]] = set()
+        for hash_key, live_anchor in self.live_features["hashes"]:
+            try:
+                anchor_bin, target_bin, delta = (int(part) for part in hash_key.split(":"))
+            except ValueError:
+                continue
+            closest = None
+            for anchor_shift in (-2, -1, 0, 1, 2):
+                for target_shift in (-2, -1, 0, 1, 2):
+                    for delay_shift in (-1, 0, 1):
+                        reference_key = (f"{anchor_bin + anchor_shift}:"
+                                         f"{target_bin + target_shift}:"
+                                         f"{delta + delay_shift}")
+                        for reference_anchor in index.get(reference_key, []):
+                            distance = abs((reference_anchor - live_anchor) - offset)
+                            if distance <= 1 and (closest is None or distance < closest[0]):
+                                try:
+                                    ref_anchor_bin, ref_target_bin, ref_delta = (
+                                        int(part) for part in reference_key.split(":")
+                                    )
+                                except ValueError:
+                                    continue
+                                closest = (distance, reference_anchor, ref_anchor_bin,
+                                           ref_target_bin, ref_delta)
+            if closest:
+                _, reference_anchor, ref_anchor_bin, ref_target_bin, ref_delta = closest
+                pairs.add((live_anchor, anchor_bin, live_anchor + delta, target_bin,
+                           reference_anchor, ref_anchor_bin,
+                           reference_anchor + ref_delta, ref_target_bin))
+        ordered = sorted(pairs)
+        # Keep the overlay readable on dense fingerprints while sampling evenly.
+        limit = 160
+        step = max(1, int(np.ceil(len(ordered) / limit)))
+        return ordered[::step][:limit]
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         self.record_button.configure(state="disabled" if busy else "normal",
-                                     text="●  Recording…" if busy else "●  Record 12 seconds")
+                                     text="●  Recording + calibrating…" if busy
+                                     else "●  Record with Noise Sample")
         self.saved_analysis_button.configure(state="disabled" if busy else "normal")
         self.upload_analysis_button.configure(state="disabled" if busy else "normal")
         self.recording_combo.configure(state="disabled" if busy else "readonly")
@@ -635,9 +823,9 @@ class RingtoneApp:
         low, high = np.percentile(reduced, (38, 99.6))
         scaled = np.clip((reduced - low) / max(high - low, 1e-9), 0, 1)
         # Draw compact time-frequency cells; time stays on x and frequency on y.
-        columns = min(scaled.shape[1], max(1, width // 6))
+        columns = min(scaled.shape[1], max(1, width // 3))
         edges = np.linspace(0, scaled.shape[1], columns + 1).astype(int)
-        rows = min(80, len(bins))
+        rows = min(160, len(bins))
         y_edges = np.linspace(0, len(bins), rows + 1).astype(int)
         palette = [(12, 25, 44), (24, 67, 93), (39, 140, 143), (84, 216, 173), (237, 226, 158)]
         def color_at(value: float) -> str:
@@ -655,13 +843,123 @@ class RingtoneApp:
                 x0, x1 = col * width / columns, (col + 1) * width / columns + 1
                 y0, y1 = height - (row + 1) * height / rows, height - row * height / rows + 1
                 canvas.create_rectangle(x0, y0, x1, y1, fill=color_at(value), outline="")
-        # Overlay detected constellation peaks.
+        for tick in range(5):
+            x = width * tick / 4
+            canvas.create_line(x, 0, x, height, fill="#1b2b40", stipple="gray50")
+            time_value = (start + (end - start) * tick / 4) * 512 / SAMPLE_RATE
+            canvas.create_text(x + (3 if tick == 0 else -3), height - 4,
+                               text=f"{time_value:.1f}s",
+                               anchor="w" if tick == 0 else "e",
+                               fill="#c2ccda", font=("Segoe UI", 7))
+        # Ordinary detected peaks form the constellation background.
         for frame, freq_bin in feature["peaks"]:
             hz = freqs[freq_bin]
             if hz <= max_hz and start <= frame < end:
                 x = (frame - start) / max(1, end - start) * width
                 y = height - hz / max_hz * height
                 canvas.create_oval(x - 1, y - 1, x + 1.7, y + 1.7, fill=accent, outline="")
+
+        is_live = canvas is self.live_spec
+        for pair in self.matched_constellation_pairs:
+            if is_live:
+                points = ((pair[0], pair[1]), (pair[2], pair[3]))
+            else:
+                points = ((pair[4], pair[5]), (pair[6], pair[7]))
+            coordinates = []
+            for frame, freq_bin in points:
+                if freq_bin < 0 or freq_bin >= len(freqs):
+                    coordinates = []
+                    break
+                hz = freqs[freq_bin]
+                if hz > max_hz or not start <= frame < end:
+                    coordinates = []
+                    break
+                x = (frame - start) / max(1, end - start) * width
+                y = height - hz / max_hz * height
+                coordinates.extend((x, y))
+            if coordinates:
+                canvas.create_line(*coordinates, fill=MATCH_COLOR, width=1.6,
+                                   stipple="gray50")
+                for point in (coordinates[:2], coordinates[2:]):
+                    x, y = point
+                    canvas.create_oval(x - 3.2, y - 3.2, x + 3.2, y + 3.2,
+                                       fill=MATCH_COLOR, outline="#081321", width=1)
+
+    def _draw_signal_comparison(self) -> None:
+        """Plot live and reference amplitude envelopes on the aligned time axis."""
+        canvas = self.comparison_graph
+        canvas.delete("all")
+        width, height = max(100, canvas.winfo_width()), max(100, canvas.winfo_height())
+        if not len(self.live_samples) or not len(self.reference_samples) or not self.last_result:
+            canvas.create_text(width / 2, height / 2,
+                               text="Identify a ringtone to compare the live signal with its reference",
+                               fill=MUTED, font=("Segoe UI", 9))
+            return
+
+        left, right, top, bottom = 48, width - 18, 18, height - 30
+        live_duration = len(self.live_samples) / SAMPLE_RATE
+        reference_duration = len(self.reference_samples) / SAMPLE_RATE
+        offset_seconds = self.last_result["offset"] * 512 / SAMPLE_RATE
+        for mark in (0, 0.5, 1):
+            y = bottom - mark * (bottom - top)
+            canvas.create_line(left, y, right, y, fill="#26354b")
+            canvas.create_text(left - 8, y, text=f"{mark:.1f}", anchor="e",
+                               fill=MUTED, font=("Segoe UI", 7))
+        duration = max(0.01, live_duration)
+        for tick in range(5):
+            x = left + (right - left) * tick / 4
+            canvas.create_line(x, top, x, bottom, fill="#17243a")
+            canvas.create_text(x, height - 13, text=f"{duration * tick / 4:.1f}s",
+                               fill=MUTED, font=("Segoe UI", 7))
+
+        count = max(80, min(600, right - left))
+
+        def envelope(samples: np.ndarray, at_time: float) -> float:
+            center = int(at_time * SAMPLE_RATE)
+            radius = max(1, int(0.012 * SAMPLE_RATE))
+            first, last = max(0, center - radius), min(len(samples), center + radius)
+            if last <= first:
+                return 0.0
+            segment = samples[first:last]
+            return float(np.sqrt(np.mean(np.square(segment))))
+
+        live_values = [envelope(self.live_samples, duration * i / (count - 1))
+                       for i in range(count)]
+        ref_times = [duration * i / (count - 1) + offset_seconds for i in range(count)]
+        reference_values = [envelope(self.reference_samples, t) if 0 <= t < reference_duration else None
+                            for t in ref_times]
+        live_scale = max(float(np.percentile(live_values, 95)), 1e-9)
+        reference_valid = [value for value in reference_values if value is not None]
+        ref_scale = max(float(np.percentile(reference_valid, 95)), 1e-9) if reference_valid else 1.0
+
+        def draw_series(values: list[float | None], scale: float, color: str) -> None:
+            previous = None
+            for i, value in enumerate(values):
+                if value is None:
+                    previous = None
+                    continue
+                x = left + (right - left) * i / (count - 1)
+                normalized = min(1.0, value / scale)
+                y = bottom - normalized * (bottom - top)
+                if previous:
+                    canvas.create_line(previous[0], previous[1], x, y, fill=color, width=1.8,
+                                       smooth=True)
+                previous = (x, y)
+
+        draw_series(live_values, live_scale, ACCENT)
+        draw_series(reference_values, ref_scale, BLUE)
+        live_anchor_frames = sorted({pair[0] for pair in self.matched_constellation_pairs})
+        if live_anchor_frames:
+            stride = max(1, int(np.ceil(len(live_anchor_frames) / 70)))
+            for frame in live_anchor_frames[::stride]:
+                t = frame * 512 / SAMPLE_RATE
+                if 0 <= t <= duration:
+                    x = left + (right - left) * t / duration
+                    canvas.create_line(x, bottom - 3, x, bottom + 3,
+                                       fill=MATCH_COLOR, width=1)
+        canvas.create_text(right - 4, top + 4,
+                           text=f"Reference shift: {offset_seconds:+.2f}s",
+                           anchor="ne", fill=MUTED, font=("Segoe UI", 8))
 
     def _draw_segments(self, query: AudioFeatures, results: list[MatchResult]) -> None:
         canvas = self.segment_canvas
@@ -670,6 +968,9 @@ class RingtoneApp:
         if not query["hashes"]:
             return
         candidate = results[0] if results else None
+        candidate_name = self.last_result["name"] if self.last_result else (
+            candidate["name"] if candidate else None
+        )
         hashes = query["hashes"]
         duration = query["duration"]
         interval = 3
@@ -685,7 +986,8 @@ class RingtoneApp:
             score = 0
             if candidate and subset:
                 partial = match_fingerprints(subset, load_library())
-                score = partial[0]["score"] if partial else 0
+                selected = next((item for item in partial if item["name"] == candidate_name), None)
+                score = selected["score"] if selected else 0
             canvas.create_rectangle(left, 3, left + cell_width, 45, fill=PANEL, outline="#223047")
             canvas.create_text(left + 8, 14, anchor="w", text=f"{i * interval:02d}–{int(end):02d}s",
                                fill=MUTED, font=("Segoe UI", 7, "bold"))
@@ -732,7 +1034,7 @@ class RingtoneApp:
             bar_width = min(54, slot * 0.46)
             center = left + slot * (i + 0.5)
             bar_top = bottom - value * (bottom - top)
-            color = ACCENT if value >= 0.12 else "#44536a"
+            color = ACCENT if value > 0 else "#44536a"
             canvas.create_rectangle(center - bar_width / 2, bar_top,
                                     center + bar_width / 2, bottom, fill=color, outline="")
             canvas.create_text(center, bottom + 12, text=f"{i * 5}–{min(duration, (i + 1) * 5):g}s",
