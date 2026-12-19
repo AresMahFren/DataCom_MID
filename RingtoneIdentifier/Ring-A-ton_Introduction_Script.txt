@@ -1,0 +1,25 @@
+Ring-A-ton Project Introduction
+
+[Opening: show the Overview screen]
+
+Hello everyone. This is Ring-A-ton, a ringtone identification application I developed for my Data Communications project.
+
+The purpose of the app is to identify a ringtone by comparing a short recording with audio files in its reference library. I can import ringtone files, record from a selected microphone, or analyze a saved recording.
+
+[Show the live recording controls and the two visualizers]
+
+For a live capture, the app first records a short noise sample, then captures the audio for analysis. The left panel shows the recording, while the right panel shows the closest reference track from the library.
+
+[Show the spectrograms and constellation legend]
+
+Ring-A-ton does not use a machine-learning model or a high-level audio-matching package. It uses signal-processing formulas that I implemented for this project. The app converts audio into frequency data with the Short-Time Fourier Transform, detects prominent frequency peaks, and connects peak pairs into a compact fingerprint. It then compares those fingerprints and uses time-offset voting to find patterns that line up.
+
+The gold lines highlight matched peak pairs. This lets me compare the live recording and the reference visually, in addition to seeing the match score and estimated offset.
+
+[Show the Analysis and Performance sections]
+
+The Analysis section compares normalized signal amplitude and shows match scores across five-second windows and three-second segments. The Performance section summarizes recognition scores and analysis time across attempts.
+
+[Closing: return to Overview]
+
+This project helped me apply frequency analysis, peak detection, and pattern matching to a practical audio-identification problem. Ring-A-ton compares recordings only with the ringtone files in its local library. Thank you for watching.
